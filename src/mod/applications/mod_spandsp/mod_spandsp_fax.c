@@ -347,6 +347,10 @@ static int phase_b_handler(void *user_data, int result)
 
 	switch_channel_set_variable(channel, "fax_ecm_used", (t30_stats.error_correcting_mode) ? "on" : "off");
 	switch_channel_set_variable(channel, "fax_t38_status", get_t38_status(pvt->t38_mode));
+	/* Phase B is only reached after the remote fax tone (CNG for rxfax, CED for
+	   txfax) was heard and the T.30 handshake began. Setting this variable here
+	   gives downstream a boolean: "spandsp confirmed a real fax on the far end". */
+	switch_channel_set_variable(channel, "fax_remote_tone_detected", "true");
 	switch_channel_set_variable(channel, "fax_local_station_id", local_ident);
 	switch_channel_set_variable(channel, "fax_remote_station_id", far_ident);
 	switch_channel_set_variable(channel, "fax_remote_country", switch_str_nil(t30_get_rx_country(pvt->t30)));
@@ -407,11 +411,13 @@ static int phase_b_handler(void *user_data, int result)
 static int phase_d_handler(void *user_data, int msg)
 {
 	t30_stats_t t30_stats;
+	const char *tmp;
 	char *fax_file_image_resolution = NULL;
 	char *fax_line_image_resolution = NULL;
 	char *fax_file_image_pixel_size = NULL;
 	char *fax_line_image_pixel_size = NULL;
 	char *fax_image_size = NULL;
+	char *fax_images_size = NULL;
 	char *fax_bad_rows = NULL;
 	char *fax_encoding = NULL;
 	char *fax_longest_bad_row_run = NULL;
@@ -459,6 +465,14 @@ static int phase_d_handler(void *user_data, int msg)
 	fax_image_size = switch_core_session_sprintf(session, "%d", t30_stats.image_size);
 	if (fax_image_size) {
 		switch_channel_set_variable(channel, "fax_image_size", fax_image_size);
+		if ((tmp = switch_channel_get_variable(channel, "fax_images_size"))) {
+			fax_images_size = switch_core_session_sprintf(session, "%d", t30_stats.image_size + atoi(tmp));
+		} else {
+			fax_images_size = switch_core_session_sprintf(session, "%d", t30_stats.image_size);
+		}
+		if (fax_images_size) {
+			switch_channel_set_variable(channel, "fax_images_size", fax_images_size);
+		}
 	}
 
 	fax_bad_rows = switch_core_session_sprintf(session, "%d", t30_stats.bad_rows);
@@ -830,6 +844,10 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 		if (pvt->verbose) {
 			span_log_set_level(fax_get_logging_state(fax), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
 			span_log_set_level(t30_get_logging_state(t30), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
+		} else {
+			/* Always enable WARNING level for important diagnostics */
+			span_log_set_level(fax_get_logging_state(fax), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_WARNING);
+			span_log_set_level(t30_get_logging_state(t30), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_WARNING);
 		}
 		break;
 	case T38_MODE:
@@ -885,6 +903,10 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 			if (pvt->verbose) {
 				span_log_set_level(t38_terminal_get_logging_state(t38), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
 				span_log_set_level(t30_get_logging_state(t30), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
+			} else {
+				/* Always enable WARNING level for important diagnostics */
+				span_log_set_level(t38_terminal_get_logging_state(t38), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_WARNING);
+				span_log_set_level(t30_get_logging_state(t30), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_WARNING);
 			}
 		}
 		break;
@@ -941,6 +963,10 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 		if (pvt->verbose) {
 			span_log_set_level(t38_gateway_get_logging_state(pvt->t38_gateway_state), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
 			span_log_set_level(t38_core_get_logging_state(pvt->t38_core), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
+		} else {
+			/* Always enable WARNING level for important diagnostics */
+			span_log_set_level(t38_gateway_get_logging_state(pvt->t38_gateway_state), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_WARNING);
+			span_log_set_level(t38_core_get_logging_state(pvt->t38_core), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_WARNING);
 		}
 
 		t38_set_t38_version(pvt->t38_core, 0);
@@ -1189,7 +1215,31 @@ static t38_mode_t negotiate_t38(pvt_t *pvt)
 		if (t38_options->T38FaxVersion > 3) {
 			t38_options->T38FaxVersion = 3;
 		}
-		t38_options->T38MaxBitRate = (pvt->disable_v17)  ?  9600  :  14400;
+		/* SDP answer rate selection.
+		 *
+		 * Default (legacy FS behavior): overwrite the offer's T38MaxBitRate /
+		 * T38FaxMaxDatagram with our local max, regardless of what the offerer
+		 * asked for. This is non-compliant with T.38 Annex B / RFC 5347 (an
+		 * answerer should return min(offer, local_max)) and breaks peers that
+		 * genuinely can't do rates above what they offered — e.g. Grandstream
+		 * HT80x firmwares that advertise 9600 and send DCN mid-handshake if
+		 * the answer bumps it to 14400.
+		 *
+		 * Opt-in: if the channel variable fax_t38_answer_min_of_two is true,
+		 * respect the offer's cap. Set this from the dialplan when matching
+		 * ${sip_user_agent} against a known-broken device, so the fix is
+		 * surgical and does not change behavior for the fleet. */
+		{
+			uint32_t local_max = (pvt->disable_v17) ? 9600 : 14400;
+			const char *min_var = switch_channel_get_variable(channel, "fax_t38_answer_min_of_two");
+			if (switch_true(min_var)) {
+				if (t38_options->T38MaxBitRate == 0 || t38_options->T38MaxBitRate > local_max) {
+					t38_options->T38MaxBitRate = local_max;
+				}
+			} else {
+				t38_options->T38MaxBitRate = local_max;
+			}
+		}
 
 		/* cisco gets mad when we set this to one in a response where they set it to 0, are we allowed to hardcode this to 1 on responses?  */
 		/*
@@ -1204,7 +1254,17 @@ static t38_mode_t negotiate_t38(pvt_t *pvt)
         if (!t38_options->T38FaxMaxBuffer) {
             t38_options->T38FaxMaxBuffer = 2000;
         }
-		t38_options->T38FaxMaxDatagram = LOCAL_FAX_MAX_DATAGRAM;
+		/* Same gating as T38MaxBitRate above. */
+		{
+			const char *min_var = switch_channel_get_variable(channel, "fax_t38_answer_min_of_two");
+			if (switch_true(min_var)) {
+				if (!t38_options->T38FaxMaxDatagram || t38_options->T38FaxMaxDatagram > LOCAL_FAX_MAX_DATAGRAM) {
+					t38_options->T38FaxMaxDatagram = LOCAL_FAX_MAX_DATAGRAM;
+				}
+			} else {
+				t38_options->T38FaxMaxDatagram = LOCAL_FAX_MAX_DATAGRAM;
+			}
+		}
 		if (!zstr(t38_options->T38FaxUdpEC) &&
 				(strcasecmp(t38_options->T38FaxUdpEC, "t38UDPRedundancy") == 0 ||
 				strcasecmp(t38_options->T38FaxUdpEC, "t38UDPFEC") == 0)) {
@@ -1509,6 +1569,19 @@ void mod_spandsp_fax_process_fax(switch_core_session_t *session, const char *dat
 		switch_channel_var_true(channel, "fax_enable_t38") ||
 		switch_channel_var_true(channel, "fax_enable_t38_insist")) {
 		switch_channel_set_app_flag_key("T38", channel, CF_APP_T38_POSSIBLE);
+	}
+
+	/* Settle delay after CF_APP_T38_POSSIBLE is set, before starting T.30.
+	 * Lets a T.38 re-INVITE arriving in this window be accepted, unlike a
+	 * pre-rxfax silence_stream which blocks before the flag is armed. */
+	{
+		const char *tmp = switch_channel_get_variable(channel, "fax_start_delay_ms");
+		if (tmp) {
+			int delay_ms = atoi(tmp);
+			if (delay_ms > 0 && delay_ms <= 10000) {
+				switch_yield(delay_ms * 1000);
+			}
+		}
 	}
 
 	pvt = pvt_init(session, app_mode);
