@@ -75,6 +75,13 @@ typedef struct switch_jb_stats_s {
 	int32_t expand_frame_len;
 	uint32_t jitter_max_ms;
 	uint32_t buffering_skip;
+	/* Diagnostic silence-leak counters. Each fires when switch_jb_get_packet
+	 * returns a status that does NOT set SFF_PLC at the RTP layer, meaning
+	 * the 20ms tick produces no audio and no concealment. Gated on
+	 * jb->media_started so call-start buffering is not counted. */
+	uint32_t empty_jb_ticks;         /* complete_frames==0 -> BREAK */
+	uint32_t buffering_skip_ticks;   /* !elastic underflow -> MORE_DATA */
+	uint32_t restart_return_ticks;   /* audio-path RESTART return from get_packet */
 	int estimate_ms;
 	int buffer_size_ms;
 } switch_jb_stats_t;
@@ -146,6 +153,7 @@ struct switch_jb_s {
 	uint32_t nack_saved_the_day;
 	uint32_t nack_didnt_save_the_day;
 	switch_bool_t elastic;
+	switch_bool_t media_started; /* set on the first put_packet, never cleared */
 	switch_codec_t *codec;
 };
 
@@ -318,6 +326,16 @@ static inline void push_to_top(switch_jb_t *jb, switch_jb_node_t *node)
 
 	switch_assert(node->next != node);
 	switch_assert(node->prev != node);
+}
+
+static void jb_export_tick_stats(switch_jb_t *jb)
+{
+	if (!jb->channel) {
+		return;
+	}
+	switch_channel_set_variable_printf(jb->channel, "rtp_jb_empty_jb_ticks", "%u", jb->jitter.stats.empty_jb_ticks);
+	switch_channel_set_variable_printf(jb->channel, "rtp_jb_buffering_skip_ticks", "%u", jb->jitter.stats.buffering_skip_ticks);
+	switch_channel_set_variable_printf(jb->channel, "rtp_jb_restart_return_ticks", "%u", jb->jitter.stats.restart_return_ticks);
 }
 
 static inline void hide_node(switch_jb_node_t *node, switch_bool_t pop)
@@ -985,6 +1003,7 @@ static inline int check_jb_size(switch_jb_t *jb)
 			switch_channel_set_variable_printf(jb->channel, "rtp_jb_forced_acceleration_ms", "%u", jb->jitter.stats.forced_acceleration * packet_ms);
 			switch_channel_set_variable_printf(jb->channel, "rtp_jb_buffering_skip", "%u", jb->jitter.stats.buffering_skip);
 			switch_channel_set_variable_printf(jb->channel, "rtp_jb_expand_ms", "%u", jb->jitter.stats.expand * packet_ms);
+			jb_export_tick_stats(jb);
 		}
 
 		if (jb->jitter.stats.jitter_max_ms < jb->jitter.stats.estimate_ms) {
@@ -1223,6 +1242,7 @@ SWITCH_DECLARE(void) switch_jb_reset(switch_jb_t *jb)
 		switch_channel_set_variable_printf(jb->channel, "rtp_jb_reset_ts_jump", "%u", jb->jitter.stats.reset_ts_jump);
 		switch_channel_set_variable_printf(jb->channel, "rtp_jb_reset_error", "%u", jb->jitter.stats.reset_error);
 		switch_channel_set_variable_printf(jb->channel, "rtp_jb_buffering_skip", "%u", jb->jitter.stats.buffering_skip);
+		jb_export_tick_stats(jb);
 	}
 
 	if (jb->type == SJB_VIDEO) {
@@ -1519,6 +1539,8 @@ SWITCH_DECLARE(switch_status_t) switch_jb_put_packet(switch_jb_t *jb, switch_rtp
 
 	switch_mutex_lock(jb->mutex);
 
+	jb->media_started = SWITCH_TRUE;
+
 	if (jb->highest_dropped_ts) {
 		if (ntohl(packet->header.ts) < jb->highest_dropped_ts) {
 			jb_debug(jb, 2, "%s", "TS ALREADY DROPPED, DROPPING PACKET\n");
@@ -1622,6 +1644,12 @@ SWITCH_DECLARE(switch_status_t) switch_jb_get_packet(switch_jb_t *jb, switch_rtp
 
 	if (jb->complete_frames == 0) {
 		jb->flush = 0;
+		/* Diagnostic: this BREAK produces no audio and no PLC at the RTP
+		 * layer. Legitimate at call start (no packets yet); mid-call it
+		 * follows a queue-draining event (hide_nodes) and is a silence leak. */
+		if (jb->media_started) {
+			jb->jitter.stats.empty_jb_ticks++;
+		}
 		switch_goto_status(SWITCH_STATUS_BREAK, end);
 	}
 
@@ -1633,6 +1661,13 @@ SWITCH_DECLARE(switch_status_t) switch_jb_get_packet(switch_jb_t *jb, switch_rtp
 			jb_debug(jb, 2, "BUFFERING %u/%u\n", jb->complete_frames , jb->frame_len);
 			jb->jitter.stats.buffering_skip++;
 			switch_channel_set_variable_printf(jb->channel, "rtp_jb_buffering_skip", "%u", jb->jitter.stats.buffering_skip);
+			/* Diagnostic: MORE_DATA return means the RTP layer will retry up
+			 * to 4 times and then emit *bytes=0 with no SFF_PLC. Legitimate
+			 * at call start (buffer filling); mid-call it follows a reset
+			 * drain and is a silence leak. */
+			if (jb->media_started) {
+				jb->jitter.stats.buffering_skip_ticks++;
+			}
 			switch_goto_status(SWITCH_STATUS_MORE_DATA, end);
 		}
 	}
@@ -1805,6 +1840,15 @@ SWITCH_DECLARE(switch_status_t) switch_jb_get_packet(switch_jb_t *jb, switch_rtp
 	}
 
  end:
+
+	/* Diagnostic: audio-path RESTART returned from get_packet leaves the RTP
+	 * layer with no case handler (SWITCH_STATUS_RESTART falls to the default
+	 * SUCCESS-like branch in switch_rtp.c) -- no SFF_PLC set, opus PLC not
+	 * called, silent 20ms tick. Video path handles RESTART explicitly.
+	 * Gated on media_started to skip call-start noise. */
+	if (jb->type != SJB_VIDEO && status == SWITCH_STATUS_RESTART && jb->media_started) {
+		jb->jitter.stats.restart_return_ticks++;
+	}
 
 	if (plc) {
 		uint16_t seq;
