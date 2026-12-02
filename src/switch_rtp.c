@@ -5816,6 +5816,12 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		status = switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, bytes);
 		if (*bytes) {
 			rtp_session->recv_msg.received_ts = switch_micro_time_now();
+			/* Physical packet receive point -- same instant we stamp received_ts.
+			 * Counts every RTP packet FS got off the wire. Used downstream as
+			 * "what came in" vs out count "what went out" to expose JB loss. */
+			if (rtp_session->session) {
+				switch_core_session_increment_rx(rtp_session->session);
+			}
 		}
 	} else {
 		*bytes = 0;
