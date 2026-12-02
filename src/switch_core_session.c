@@ -52,6 +52,11 @@ SWITCH_DECLARE(void) switch_core_session_increment_read(switch_core_session_t *s
 	session->stats.in_count++;
 }
 
+SWITCH_DECLARE(void) switch_core_session_increment_rx(switch_core_session_t *session)
+{
+	session->stats.in_rx++;
+}
+
 SWITCH_DECLARE(void) switch_core_session_set_io_stats(switch_core_session_t *session, packet_stats_io_info_t *packet_stats_io_info)
 {
 	if ((session->stats.io_info.out_ssrc != 0 && session->stats.io_info.out_ssrc != packet_stats_io_info->out_ssrc)

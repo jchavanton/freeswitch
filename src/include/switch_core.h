@@ -109,6 +109,7 @@ typedef struct packet_stats {
 	float average;
 	uint32_t in_count;
 	uint32_t in_plc;
+	uint32_t in_rx;     /* Packets received via RTP and about to enter the JB. */
 	uint32_t count;
 	packet_stats_io_info_t io_info;
 	switch_bool_t reported;
@@ -281,6 +282,7 @@ static inline void *switch_must_realloc(void *_b, size_t _z)
 
 SWITCH_DECLARE(void) switch_core_session_increment_read(switch_core_session_t *session);
 SWITCH_DECLARE(void) switch_core_session_increment_plc(switch_core_session_t *session);
+SWITCH_DECLARE(void) switch_core_session_increment_rx(switch_core_session_t *session);
 SWITCH_DECLARE(void) packet_stats_print(switch_core_session_t *session);
 SWITCH_DECLARE(void) switch_core_session_set_io_stats(switch_core_session_t *session, packet_stats_io_info_t *packet_stats_io_info);
 SWITCH_DECLARE(void) switch_core_screen_size(int *x, int *y);

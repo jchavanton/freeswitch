@@ -314,7 +314,7 @@ void packet_stats_print(switch_core_session_t *session) {
 		switch_channel_set_variable_printf(session->channel, "packet_stats_report",
 			"{"
 			"\"in\" : { \"ssrc\": \"0x%08X\", \"remote_socket\": \"%s:%u\", \"local_socket\": \"%s:%u\""
-			", \"codec\": \"%s\", \"count\": %u, \"plc\": %u}"
+			", \"codec\": \"%s\", \"count\": %u, \"plc\": %u, \"rx\": %u}"
 			","
 			"\"out\" : { \"ssrc\": \"0x%08X\", \"remote_socket\": \"%s:%u\", \"local_socket\": \"%s:%u\""
 			", \"codec\": \"%s\", \"count\": %u, \"max\": %d, \"avg\": %.2f }}",
@@ -326,6 +326,7 @@ void packet_stats_print(switch_core_session_t *session) {
 			session->stats.io_info.in_codec,
 			session->stats.in_count,
 			session->stats.in_plc,
+			session->stats.in_rx,
 			session->stats.io_info.out_ssrc,
                switch_get_addr(out_ipbuf, sizeof(out_ipbuf), session->stats.io_info.out_remote_addr),
                session->stats.io_info.out_local_addr->port,
