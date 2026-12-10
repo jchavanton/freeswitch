@@ -1,0 +1,55 @@
+<configuration name="sherpa_onnx.conf" description="sherpa-onnx streaming ASR">
+  <settings>
+    <!-- Relative paths (models and grammars) resolve against grammar-dir.
+         Defaults to FreeSWITCH's grammar dir. -->
+    <!--<param name="grammar-dir" value="/usr/local/freeswitch/grammar"/>-->
+
+    <!-- Streaming transducer model (e.g. sherpa-onnx-streaming-zipformer-en-*) -->
+    <param name="encoder" value="sherpa/encoder.onnx"/>
+    <param name="decoder" value="sherpa/decoder.onnx"/>
+    <param name="joiner"  value="sherpa/joiner.onnx"/>
+    <param name="tokens"  value="sherpa/tokens.txt"/>
+    <param name="num-threads" value="1"/>
+    <param name="provider" value="cpu"/>
+    <param name="feature-sample-rate" value="16000"/>
+    <param name="feature-dim" value="80"/>
+
+    <!-- modified_beam_search is required for grammar phrases to be used as hotwords -->
+    <param name="decoding-method" value="modified_beam_search"/>
+    <param name="max-active-paths" value="4"/>
+    <param name="hotwords-score" value="1.5"/>
+    <!-- How hotword phrases are tokenized; must match the model.
+         English zipformer: modeling-unit=bpe + bpe-vocab=bpe.vocab (ships with the model) -->
+    <!--<param name="modeling-unit" value="bpe"/>-->
+    <!--<param name="bpe-vocab" value="sherpa/bpe.vocab"/>-->
+    <!-- many English zipformer models use uppercase BPE tokens -->
+    <param name="hotwords-uppercase" value="false"/>
+
+    <!-- Endpointing, seconds. rule2 = trailing silence that ends an utterance. -->
+    <param name="rule1-min-trailing-silence" value="2.4"/>
+    <param name="rule2-min-trailing-silence" value="0.8"/>
+    <param name="rule3-min-utterance-length" value="20"/>
+
+    <!-- Grammar mapping: word-level similarity (0..1) needed to accept a phrase -->
+    <param name="match-threshold" value="0.75"/>
+
+    <!-- Speech gate: model text only counts as speech (barge-in, stops no-input
+         timer) after min-voiced-ms of frames with RMS >= energy-threshold (int16).
+         Text produced from line/comfort noise alone is discarded. -->
+    <param name="energy-threshold" value="200"/>
+    <param name="min-voiced-ms" value="100"/>
+
+    <!-- Per-request defaults (ms); overridable via {no-input-timeout=...} -->
+    <param name="no-input-timeout" value="5000"/>
+    <param name="speech-timeout" value="15000"/>
+    <param name="start-input-timers" value="false"/>
+
+    <!-- false (default): pass the call's native rate and let sherpa-onnx resample.
+         true: FreeSWITCH core resamples to feature-sample-rate first. In testing
+         the core path lost words on 8 kHz audio. -->
+    <param name="core-resample" value="false"/>
+
+    <!-- Serialize decode across calls on the shared recognizer (debug/safety) -->
+    <param name="serialize-decode" value="false"/>
+  </settings>
+</configuration>
