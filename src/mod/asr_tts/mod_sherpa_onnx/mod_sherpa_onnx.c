@@ -19,9 +19,11 @@
  * ------
  *  - One SherpaOnnxOnlineRecognizer (model) is created at module load and
  *    shared; every ASR handle owns its own SherpaOnnxOnlineStream.
- *  - Audio is decoded inline in asr_feed (media-bug read thread), the same
- *    way mod_pocketsphinx does it. TODO: move decode to a worker pool if
- *    per-chunk decode time shows up as read-path jitter.
+ *  - asr_feed runs on the channel's media thread, so it only queues the frame
+ *    (at most 2 s of backlog, then it drops and counts). Each handle has a
+ *    decode thread that runs the model, so a decode never delays the leg's
+ *    audio. Result offsets (start-ms/end-ms) follow the audio the decode
+ *    thread consumed, not wall time.
  *  - Grammars: the grammar argument is the path to a phrase-list JSON array
  *    (e.g. "<base>.vosk.json", Vosk word-list style). A sibling "<base>.tags.json" (phrase ->
  *    semantic tag) is loaded when present. sherpa-onnx has no strict
@@ -106,6 +108,14 @@ typedef struct {
 	int nwords;
 } so_phrase_t;
 
+/* With auto-resume, the decode thread queues what the core's speech thread
+ * collects: a barge-in (begin-speaking) or a finished result's XML. */
+typedef struct so_event_s {
+	int barge;
+	char *xml;
+	struct so_event_s *next;
+} so_event_t;
+
 typedef struct {
 	uint32_t flags;
 	switch_mutex_t *flag_mutex;
@@ -144,7 +154,33 @@ typedef struct {
 	/* timing, in samples at so->rate since the handle opened */
 	uint64_t samples;
 	uint64_t utt_start, utt_end;   /* last result's first-text and endpoint offsets */
+	/* asr_feed cost on the media thread */
+	uint64_t feed_n, feed_us_total;
+	switch_time_t feed_us_max;
+	uint64_t feed_over5, feed_over10, feed_over20;
+
+	/* Decode worker. asr_feed runs on the channel's media thread, so it only queues
+	 * the frame; this thread runs the model. so->mutex guards the stream as before,
+	 * q_mutex guards only the queue, so the media thread never waits on a decode. */
+	switch_thread_t *worker;
+	switch_mutex_t *q_mutex;
+	switch_thread_cond_t *q_cond;
+	int16_t *q;
+	size_t q_len, q_cap, q_max;    /* samples */
+	int q_stop;
+	uint64_t q_skip;               /* samples dropped since the worker last ran */
+	uint64_t q_dropped;            /* samples dropped because the backlog passed q_max */
+	size_t q_peak;
+	uint64_t wsamples;             /* samples the worker has consumed: the clock for start-ms/end-ms */
+	uint64_t dec_n, dec_us_total;
+	switch_time_t dec_us_max;
+
+	switch_asr_handle_t *ah;
+	so_event_t *ev_head, *ev_tail;  /* guarded by flag_mutex */
 } sherpa_t;
+
+static void *SWITCH_THREAD_FUNC decode_worker(switch_thread_t *thread, void *obj);
+static void worker_stop(sherpa_t *so);
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -296,6 +332,75 @@ static void start_utterance(sherpa_t *so)
 	so->voiced_ms = 0;
 }
 
+static char *text_xml(sherpa_t *so)
+{
+	const char *gname = switch_str_nil(so->grammar_name);
+	char *input = xml_escape(so->matched);
+	char *instance = xml_escape(so->tag ? so->tag : so->matched);
+	char *raw = xml_escape(so->hyp);
+	char *xml = switch_mprintf("<?xml version=\"1.0\"?>\n"
+							   "<result grammar=\"%s\">\n"
+							   "  <interpretation grammar=\"%s\" confidence=\"%d\" start-ms=\"%llu\" end-ms=\"%llu\">\n"
+							   "    <instance>%s</instance>\n"
+							   "    <input mode=\"speech\">%s</input>\n"
+							   "    <raw>%s</raw>\n"
+							   "  </interpretation>\n"
+							   "</result>\n", gname, gname, so->confidence, (unsigned long long) (so->utt_start * 1000 / so->rate),
+							   (unsigned long long) (so->utt_end * 1000 / so->rate), instance, input, raw);
+	switch_safe_free(input);
+	switch_safe_free(instance);
+	switch_safe_free(raw);
+	return xml;
+}
+
+static char *nomatch_xml(sherpa_t *so)
+{
+	char *raw = xml_escape(so->hyp);
+	char *xml = switch_mprintf("<?xml version=\"1.0\"?>\n"
+							   "<result grammar=\"%s\">\n"
+							   "  <interpretation>\n"
+							   "    <input mode=\"speech\"><nomatch/></input>\n"
+							   "    <raw>%s</raw>\n"
+							   "  </interpretation>\n"
+							   "</result>\n", switch_str_nil(so->grammar_name), raw);
+	switch_safe_free(raw);
+	return xml;
+}
+
+static void event_push(sherpa_t *so, int barge, char *xml)
+{
+	so_event_t *e = calloc(1, sizeof(*e));
+
+	if (!e) {
+		switch_safe_free(xml);
+		return;
+	}
+	e->barge = barge;
+	e->xml = xml;
+	switch_mutex_lock(so->flag_mutex);
+	if (so->ev_tail) so->ev_tail->next = e; else so->ev_head = e;
+	so->ev_tail = e;
+	switch_mutex_unlock(so->flag_mutex);
+}
+
+static so_event_t *event_pop(sherpa_t *so)
+{
+	so_event_t *e;
+
+	switch_mutex_lock(so->flag_mutex);
+	if ((e = so->ev_head)) {
+		so->ev_head = e->next;
+		if (!so->ev_head) so->ev_tail = NULL;
+	}
+	switch_mutex_unlock(so->flag_mutex);
+	return e;
+}
+
+static int continuous(sherpa_t *so)
+{
+	return so->ah && switch_test_flag(so->ah, SWITCH_ASR_FLAG_AUTO_RESUME);
+}
+
 /* Map a final transcript onto the grammar. Sets HAS_TEXT or NOMATCH. */
 static void finalize_result(sherpa_t *so, const char *text)
 {
@@ -306,7 +411,7 @@ static void finalize_result(sherpa_t *so, const char *text)
 	float best_score = -1.0f;
 
 	so->hyp = switch_core_strdup(so->pool, text);
-	so->utt_end = so->samples;
+	so->utt_end = so->wsamples;
 	so->matched = NULL;
 	so->tag = NULL;
 	so->confidence = 0;
@@ -354,6 +459,7 @@ static switch_status_t sherpa_asr_open(switch_asr_handle_t *ah, const char *code
 	switch_mutex_init(&so->flag_mutex, SWITCH_MUTEX_NESTED, ah->memory_pool);
 	switch_mutex_init(&so->mutex, SWITCH_MUTEX_NESTED, ah->memory_pool);
 	ah->private_info = so;
+	so->ah = ah;
 
 	/* Ask the core to deliver audio at the model's feature rate: when
 	 * native_rate != samplerate (the session read rate), switch_core_asr_feed()
@@ -388,6 +494,20 @@ static switch_status_t sherpa_asr_open(switch_asr_handle_t *ah, const char *code
 	if (!so->stream) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "sherpa_onnx: failed to create stream\n");
 		return SWITCH_STATUS_FALSE;
+	}
+
+	switch_mutex_init(&so->q_mutex, SWITCH_MUTEX_NESTED, ah->memory_pool);
+	switch_thread_cond_create(&so->q_cond, ah->memory_pool);
+	so->q_max = (size_t) so->rate * 2;   /* 2 s of backlog */
+	{
+		switch_threadattr_t *attr = NULL;
+		switch_threadattr_create(&attr, ah->memory_pool);
+		switch_threadattr_stacksize_set(attr, 1024 * 1024);
+		if (switch_thread_create(&so->worker, attr, decode_worker, so, ah->memory_pool) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "sherpa_onnx: failed to start the decode thread\n");
+			so->worker = NULL;
+			return SWITCH_STATUS_FALSE;
+		}
 	}
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -491,11 +611,29 @@ static switch_status_t sherpa_asr_close(switch_asr_handle_t *ah, switch_asr_flag
 {
 	sherpa_t *so = (sherpa_t *) ah->private_info;
 
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "sherpa_onnx: feed stats audio_ms=%llu frames=%llu total_us=%llu max_us=%llu over5ms=%llu over10ms=%llu over20ms=%llu\n",
+					  (unsigned long long) (so->rate ? so->samples * 1000 / so->rate : 0), (unsigned long long) so->feed_n, (unsigned long long) so->feed_us_total,
+					  (unsigned long long) so->feed_us_max, (unsigned long long) so->feed_over5, (unsigned long long) so->feed_over10, (unsigned long long) so->feed_over20);
+
+	worker_stop(so);
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "sherpa_onnx: worker stats batches=%llu total_us=%llu max_us=%llu backlog_peak_ms=%llu dropped_ms=%llu\n",
+					  (unsigned long long) so->dec_n, (unsigned long long) so->dec_us_total, (unsigned long long) so->dec_us_max,
+					  (unsigned long long) (so->rate ? so->q_peak * 1000 / so->rate : 0), (unsigned long long) (so->rate ? so->q_dropped * 1000 / so->rate : 0));
+
 	switch_mutex_lock(so->mutex);
 	if (so->stream) {
 		SherpaOnnxDestroyOnlineStream(so->stream);
 		so->stream = NULL;
 	}
+	switch_safe_free(so->q);
+	{
+		so_event_t *e;
+		while ((e = event_pop(so))) {
+			switch_safe_free(e->xml);
+			free(e);
+		}
+	}
+	so->q_len = so->q_cap = 0;
 	switch_safe_free(so->fbuf);
 	so->fbuf_len = 0;
 	switch_mutex_unlock(so->mutex);
@@ -505,18 +643,16 @@ static switch_status_t sherpa_asr_close(switch_asr_handle_t *ah, switch_asr_flag
 	return SWITCH_STATUS_SUCCESS;
 }
 
-static switch_status_t sherpa_asr_feed(switch_asr_handle_t *ah, void *data, unsigned int len, switch_asr_flag_t *flags)
+/* Runs on the decode worker: one chunk of audio through the model. */
+static void process_audio(sherpa_t *so, const int16_t *pcm, size_t n)
 {
-	sherpa_t *so = (sherpa_t *) ah->private_info;
-	const int16_t *pcm = (const int16_t *) data;
-	size_t i, n = len / sizeof(int16_t);
+	size_t i;
 	const SherpaOnnxOnlineRecognizerResult *r;
 	switch_time_t now;
 	int endpoint;
 
-	if (switch_test_flag(ah, SWITCH_ASR_FLAG_CLOSED)) return SWITCH_STATUS_BREAK;
-	so->samples += n;
-	if (!switch_test_flag(so, SOFLAG_READY) || !n) return SWITCH_STATUS_SUCCESS;
+	so->wsamples += n;
+	if (!switch_test_flag(so, SOFLAG_READY) || !n) return;
 
 	switch_mutex_lock(so->mutex);
 	if (!so->stream) goto end;
@@ -555,18 +691,20 @@ static switch_status_t sherpa_asr_feed(switch_asr_handle_t *ah, void *data, unsi
 	if (r && !zstr(r->text) && !switch_test_flag(so, SOFLAG_SPEECH) && so->voiced_ms >= so->min_voiced_ms) {
 		/* first words: stop no-input timer and signal barge-in */
 		switch_mutex_lock(so->flag_mutex);
-		switch_set_flag(so, SOFLAG_SPEECH | SOFLAG_BARGE);
+		switch_set_flag(so, continuous(so) ? SOFLAG_SPEECH : SOFLAG_SPEECH | SOFLAG_BARGE);
 		switch_clear_flag(so, SOFLAG_INPUT_TIMERS);
 		switch_mutex_unlock(so->flag_mutex);
 		so->speech_start = now;
-		so->utt_start = so->samples;
+		so->utt_start = so->wsamples;
+		if (continuous(so)) event_push(so, 1, NULL);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "sherpa_onnx: speech start '%s'\n", r->text);
 	}
 
 	endpoint = SherpaOnnxOnlineStreamIsEndpoint(globals.recognizer, so->stream);
 
 	if (switch_test_flag(so, SOFLAG_SPEECH)) {
-		int max_speech = so->speech_timeout > 0 && (now - so->speech_start) / 1000 >= so->speech_timeout;
+		/* audio time, so the cut does not depend on how the decode thread batches */
+		int max_speech = so->speech_timeout > 0 && (so->wsamples - so->utt_start) * 1000 / so->rate >= (uint64_t) so->speech_timeout;
 		if (endpoint || max_speech) {
 			if (max_speech && !endpoint) {
 				/* flush whatever is left in the model's lookahead */
@@ -576,6 +714,13 @@ static switch_status_t sherpa_asr_feed(switch_asr_handle_t *ah, void *data, unsi
 				r = SherpaOnnxGetOnlineStreamResult(globals.recognizer, so->stream);
 			}
 			finalize_result(so, r && r->text ? r->text : "");
+			if (continuous(so)) {
+				/* Queue the result and restart on this frame, so where the next
+				 * utterance starts depends only on the audio, not on when the
+				 * speech thread collects the result. */
+				event_push(so, 0, switch_test_flag(so, SOFLAG_HAS_TEXT) ? text_xml(so) : nomatch_xml(so));
+				start_utterance(so);
+			}
 		}
 	} else {
 		if (endpoint) {
@@ -598,6 +743,105 @@ static switch_status_t sherpa_asr_feed(switch_asr_handle_t *ah, void *data, unsi
 
 end:
 	switch_mutex_unlock(so->mutex);
+}
+
+static void *SWITCH_THREAD_FUNC decode_worker(switch_thread_t *thread, void *obj)
+{
+	sherpa_t *so = (sherpa_t *) obj;
+	int16_t *buf = NULL;
+	size_t cap = 0, n, off, chunk = so->rate / 50 ? so->rate / 50 : 160;   /* 20 ms, as the media bug delivers it */
+	uint64_t skip;
+	switch_time_t t0, d;
+
+	switch_mutex_lock(so->q_mutex);
+	for (;;) {
+		while (!so->q_len && !so->q_stop) {
+			switch_thread_cond_wait(so->q_cond, so->q_mutex);
+		}
+		if (so->q_stop) break;
+		if (cap < so->q_len) {
+			int16_t *nb = realloc(buf, so->q_len * sizeof(int16_t));
+			if (!nb) { so->q_len = 0; continue; }
+			buf = nb;
+			cap = so->q_len;
+		}
+		n = so->q_len;
+		memcpy(buf, so->q, n * sizeof(int16_t));
+		so->q_len = 0;
+		skip = so->q_skip;
+		so->q_skip = 0;
+		switch_mutex_unlock(so->q_mutex);
+
+		so->wsamples += skip;
+		t0 = switch_time_now();
+		for (off = 0; off < n; off += chunk) {
+			process_audio(so, buf + off, n - off < chunk ? n - off : chunk);
+		}
+		d = switch_time_now() - t0;
+		so->dec_n++;
+		so->dec_us_total += d;
+		if (d > so->dec_us_max) so->dec_us_max = d;
+
+		switch_mutex_lock(so->q_mutex);
+	}
+	switch_mutex_unlock(so->q_mutex);
+	switch_safe_free(buf);
+	return NULL;
+}
+
+static void worker_stop(sherpa_t *so)
+{
+	switch_status_t st;
+
+	if (!so->worker) return;
+	switch_mutex_lock(so->q_mutex);
+	so->q_stop = 1;
+	switch_thread_cond_signal(so->q_cond);
+	switch_mutex_unlock(so->q_mutex);
+	switch_thread_join(&st, so->worker);
+	so->worker = NULL;
+}
+
+static switch_status_t sherpa_asr_feed(switch_asr_handle_t *ah, void *data, unsigned int len, switch_asr_flag_t *flags)
+{
+	sherpa_t *so = (sherpa_t *) ah->private_info;
+	switch_time_t t0 = switch_time_now(), d;
+	size_t n = len / sizeof(int16_t);
+
+	if (switch_test_flag(ah, SWITCH_ASR_FLAG_CLOSED)) return SWITCH_STATUS_BREAK;
+	if (!n || !so->worker) return SWITCH_STATUS_SUCCESS;
+
+	switch_mutex_lock(so->q_mutex);
+	so->samples += n;
+	if (so->q_len + n > so->q_max) {
+		/* the worker is more than q_max behind: drop rather than grow or block */
+		so->q_dropped += n;
+		so->q_skip += n;
+	} else {
+		if (so->q_cap < so->q_len + n) {
+			size_t nc = (so->q_len + n) * 2;
+			int16_t *nb = realloc(so->q, nc * sizeof(int16_t));
+			if (nb) { so->q = nb; so->q_cap = nc; }
+		}
+		if (so->q_cap >= so->q_len + n) {
+			memcpy(so->q + so->q_len, data, n * sizeof(int16_t));
+			so->q_len += n;
+			if (so->q_len > so->q_peak) so->q_peak = so->q_len;
+		} else {
+			so->q_dropped += n;
+			so->q_skip += n;
+		}
+	}
+	switch_thread_cond_signal(so->q_cond);
+	switch_mutex_unlock(so->q_mutex);
+
+	d = switch_time_now() - t0;
+	so->feed_n++;
+	so->feed_us_total += d;
+	if (d > so->feed_us_max) so->feed_us_max = d;
+	if (d > 5000) so->feed_over5++;
+	if (d > 10000) so->feed_over10++;
+	if (d > 20000) so->feed_over20++;
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -622,7 +866,7 @@ static switch_status_t sherpa_asr_check_results(switch_asr_handle_t *ah, switch_
 {
 	sherpa_t *so = (sherpa_t *) ah->private_info;
 
-	return (switch_test_flag(so, SOFLAG_NOINPUT) || switch_test_flag(so, SOFLAG_NOMATCH) ||
+	return (so->ev_head || switch_test_flag(so, SOFLAG_NOINPUT) || switch_test_flag(so, SOFLAG_NOMATCH) ||
 			switch_test_flag(so, SOFLAG_HAS_TEXT) || switch_test_flag(so, SOFLAG_BARGE)) ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
 }
 
@@ -631,6 +875,18 @@ static switch_status_t sherpa_asr_get_results(switch_asr_handle_t *ah, char **xm
 	sherpa_t *so = (sherpa_t *) ah->private_info;
 	switch_status_t status = SWITCH_STATUS_SUCCESS;
 	const char *gname = switch_str_nil(so->grammar_name);
+	so_event_t *e;
+
+	/* continuous mode: one queued event per call, in order */
+	if ((e = event_pop(so))) {
+		if (e->barge) {
+			status = SWITCH_STATUS_BREAK;
+		} else {
+			*xmlstr = e->xml;
+		}
+		free(e);
+		return status;
+	}
 
 	if (switch_test_flag(so, SOFLAG_BARGE)) {
 		switch_clear_flag_locked(so, SOFLAG_BARGE);
@@ -638,27 +894,8 @@ static switch_status_t sherpa_asr_get_results(switch_asr_handle_t *ah, char **xm
 	}
 
 	if (switch_test_flag(so, SOFLAG_HAS_TEXT)) {
-		char *input = xml_escape(so->matched);
-		char *instance = xml_escape(so->tag ? so->tag : so->matched);
-		char *raw = xml_escape(so->hyp);
-
 		switch_clear_flag_locked(so, SOFLAG_HAS_TEXT);
-		*xmlstr = switch_mprintf("<?xml version=\"1.0\"?>\n"
-								 "<result grammar=\"%s\">\n"
-								 "  <interpretation grammar=\"%s\" confidence=\"%d\" start-ms=\"%llu\" end-ms=\"%llu\">\n"
-								 "    <instance>%s</instance>\n"
-								 "    <input mode=\"speech\">%s</input>\n"
-								 "    <raw>%s</raw>\n"
-								 "  </interpretation>\n"
-								 "</result>\n", gname, gname, so->confidence, (unsigned long long) (so->utt_start * 1000 / so->rate), (unsigned long long) (so->utt_end * 1000 / so->rate), instance, input, raw);
-		switch_safe_free(input);
-		switch_safe_free(instance);
-		switch_safe_free(raw);
-
-		if (switch_test_flag(ah, SWITCH_ASR_FLAG_AUTO_RESUME)) {
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "sherpa_onnx: auto resuming\n");
-			sherpa_asr_resume(ah);
-		}
+		*xmlstr = text_xml(so);
 	} else if (switch_test_flag(so, SOFLAG_NOINPUT)) {
 		switch_clear_flag_locked(so, SOFLAG_NOINPUT);
 		*xmlstr = switch_mprintf("<?xml version=\"1.0\"?>\n"
@@ -668,17 +905,8 @@ static switch_status_t sherpa_asr_get_results(switch_asr_handle_t *ah, char **xm
 								 "  </interpretation>\n"
 								 "</result>\n", gname);
 	} else if (switch_test_flag(so, SOFLAG_NOMATCH)) {
-		char *raw = xml_escape(so->hyp);
-
 		switch_clear_flag_locked(so, SOFLAG_NOMATCH);
-		*xmlstr = switch_mprintf("<?xml version=\"1.0\"?>\n"
-								 "<result grammar=\"%s\">\n"
-								 "  <interpretation>\n"
-								 "    <input mode=\"speech\"><nomatch/></input>\n"
-								 "    <raw>%s</raw>\n"
-								 "  </interpretation>\n"
-								 "</result>\n", gname, raw);
-		switch_safe_free(raw);
+		*xmlstr = nomatch_xml(so);
 	}
 
 	return status;
