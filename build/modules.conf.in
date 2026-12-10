@@ -59,6 +59,7 @@ applications/mod_voicemail
 #asr_tts/mod_cepstral
 #asr_tts/mod_flite
 #asr_tts/mod_pocketsphinx
+#asr_tts/mod_sherpa_onnx
 #asr_tts/mod_tts_commandline
 codecs/mod_amr
 #codecs/mod_amrwb
