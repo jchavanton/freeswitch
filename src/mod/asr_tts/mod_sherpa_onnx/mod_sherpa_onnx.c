@@ -140,6 +140,10 @@ typedef struct {
 
 	float *fbuf;
 	size_t fbuf_len;
+
+	/* timing, in samples at so->rate since the handle opened */
+	uint64_t samples;
+	uint64_t utt_start, utt_end;   /* last result's first-text and endpoint offsets */
 } sherpa_t;
 
 /* ---------------------------------------------------------------- helpers */
@@ -302,6 +306,7 @@ static void finalize_result(sherpa_t *so, const char *text)
 	float best_score = -1.0f;
 
 	so->hyp = switch_core_strdup(so->pool, text);
+	so->utt_end = so->samples;
 	so->matched = NULL;
 	so->tag = NULL;
 	so->confidence = 0;
@@ -510,6 +515,7 @@ static switch_status_t sherpa_asr_feed(switch_asr_handle_t *ah, void *data, unsi
 	int endpoint;
 
 	if (switch_test_flag(ah, SWITCH_ASR_FLAG_CLOSED)) return SWITCH_STATUS_BREAK;
+	so->samples += n;
 	if (!switch_test_flag(so, SOFLAG_READY) || !n) return SWITCH_STATUS_SUCCESS;
 
 	switch_mutex_lock(so->mutex);
@@ -553,6 +559,7 @@ static switch_status_t sherpa_asr_feed(switch_asr_handle_t *ah, void *data, unsi
 		switch_clear_flag(so, SOFLAG_INPUT_TIMERS);
 		switch_mutex_unlock(so->flag_mutex);
 		so->speech_start = now;
+		so->utt_start = so->samples;
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "sherpa_onnx: speech start '%s'\n", r->text);
 	}
 
@@ -638,12 +645,12 @@ static switch_status_t sherpa_asr_get_results(switch_asr_handle_t *ah, char **xm
 		switch_clear_flag_locked(so, SOFLAG_HAS_TEXT);
 		*xmlstr = switch_mprintf("<?xml version=\"1.0\"?>\n"
 								 "<result grammar=\"%s\">\n"
-								 "  <interpretation grammar=\"%s\" confidence=\"%d\">\n"
+								 "  <interpretation grammar=\"%s\" confidence=\"%d\" start-ms=\"%llu\" end-ms=\"%llu\">\n"
 								 "    <instance>%s</instance>\n"
 								 "    <input mode=\"speech\">%s</input>\n"
 								 "    <raw>%s</raw>\n"
 								 "  </interpretation>\n"
-								 "</result>\n", gname, gname, so->confidence, instance, input, raw);
+								 "</result>\n", gname, gname, so->confidence, (unsigned long long) (so->utt_start * 1000 / so->rate), (unsigned long long) (so->utt_end * 1000 / so->rate), instance, input, raw);
 		switch_safe_free(input);
 		switch_safe_free(instance);
 		switch_safe_free(raw);
