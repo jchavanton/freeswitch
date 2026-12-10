@@ -82,6 +82,7 @@ static struct {
 	int start_input_timers;
 
 	int serialize_decode;
+	int auto_resume;         /* keep listening after each result (continuous dictation) */
 	int energy_threshold;       /* frame RMS (int16) counted as voiced */
 	int min_voiced_ms;          /* voiced audio required before text counts as speech */
 	int core_resample;     /* 1: FS core resamples to feature rate; 0: sherpa-onnx does */
@@ -366,6 +367,7 @@ static switch_status_t sherpa_asr_open(switch_asr_handle_t *ah, const char *code
 						  rate, globals.feature_sample_rate, globals.core_resample ? "FreeSWITCH core" : "sherpa-onnx");
 	}
 	ah->codec = switch_core_strdup(ah->memory_pool, "L16");
+	if (globals.auto_resume) switch_set_flag(ah, SWITCH_ASR_FLAG_AUTO_RESUME);
 
 	so->no_input_timeout = globals.no_input_timeout;
 	so->speech_timeout = globals.speech_timeout;
@@ -704,6 +706,8 @@ static void sherpa_asr_text_param(switch_asr_handle_t *ah, char *param, const ch
 		so->energy_threshold = atoi(val);
 	} else if (!strcasecmp(param, "min-voiced-ms") && switch_is_number(val)) {
 		so->min_voiced_ms = atoi(val);
+	} else if (!strcasecmp(param, "auto-resume")) {
+		if (switch_true(val)) switch_set_flag(ah, SWITCH_ASR_FLAG_AUTO_RESUME); else switch_clear_flag(ah, SWITCH_ASR_FLAG_AUTO_RESUME);
 	} else if (!strcasecmp(param, "match-threshold")) {
 		so->match_threshold = (float) atof(val);
 	} else {
@@ -797,6 +801,7 @@ static switch_status_t load_config(void)
 			else if (!strcasecmp(var, "no-input-timeout")) globals.no_input_timeout = atoi(val);
 			else if (!strcasecmp(var, "speech-timeout")) globals.speech_timeout = atoi(val);
 			else if (!strcasecmp(var, "start-input-timers")) globals.start_input_timers = switch_true(val);
+			else if (!strcasecmp(var, "auto-resume")) globals.auto_resume = switch_true(val);
 			else if (!strcasecmp(var, "energy-threshold")) globals.energy_threshold = atoi(val);
 			else if (!strcasecmp(var, "min-voiced-ms")) globals.min_voiced_ms = atoi(val);
 			else if (!strcasecmp(var, "core-resample")) globals.core_resample = switch_true(val);

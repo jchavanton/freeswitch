@@ -44,6 +44,11 @@
     <param name="speech-timeout" value="15000"/>
     <param name="start-input-timers" value="false"/>
 
+    <!-- Keep listening after each result instead of stopping (continuous
+         dictation, e.g. watching a bridged leg with detect_speech). With it
+         off, recognition stops after the first result until resumed. -->
+    <param name="auto-resume" value="false"/>
+
     <!-- false (default): pass the call's native rate and let sherpa-onnx resample.
          true: FreeSWITCH core resamples to feature-sample-rate first. In testing
          the core path lost words on 8 kHz audio. -->
