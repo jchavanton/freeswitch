@@ -1,0 +1,19 @@
+<include>
+  <!-- Own context so the vanilla "default" warning/sleep extensions don't run.
+       loopback/sherpa_<grammar>/sherpa_test : B-leg runs detection.
+       <grammar> = dictation | a file under /tests/grammars without .vosk.json -->
+  <context name="sherpa_test">
+    <extension name="sherpa_test">
+      <condition field="destination_number" expression="^sherpa_dictation$" break="never">
+        <action application="set" data="sherpa_grammar=builtin:dictation"/>
+        <anti-action application="set" data="sherpa_grammar=/tests/grammars/${destination_number:7}.vosk.json"/>
+      </condition>
+      <condition field="destination_number" expression="^sherpa_(.+)$">
+        <action application="answer"/>
+        <action application="play_and_detect_speech" data="silence_stream://30000 detect:sherpa_onnx ${sherpa_grammar}"/>
+        <action application="log" data="CRIT SHERPA_RESULT ${detect_speech_result:-none}"/>
+        <action application="hangup"/>
+      </condition>
+    </extension>
+  </context>
+</include>
