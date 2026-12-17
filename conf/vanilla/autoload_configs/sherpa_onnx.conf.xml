@@ -53,6 +53,15 @@
          detect_speech stop, this does not interrupt a bridged call's audio -->
     <param name="max-listen-ms" value="0"/>
 
+    <!-- Recognizers open at once, each with its own decode thread; past it,
+         detect_speech fails on that call (which goes on without it) and the
+         channel gets sherpa_onnx_refused=true. 0 for no limit. -->
+    <param name="max-sessions" value="0"/>
+    <!-- nice of the decode threads. They run SCHED_OTHER, always below the
+         realtime media threads; -10 puts them ahead of the host's other normal
+         work. max-sessions bounds what that can take. -->
+    <param name="decode-nice" value="-10"/>
+
     <!-- false (default): pass the call's native rate and let sherpa-onnx resample.
          true: FreeSWITCH core resamples to feature-sample-rate first. In testing
          the core path lost words on 8 kHz audio. -->
