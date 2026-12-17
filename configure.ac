@@ -1496,6 +1496,28 @@ PKG_CHECK_MODULES([FLITE], [flite >= 2],[],[
 
 AM_CONDITIONAL([HAVE_FLITE],[$flite])
 
+dnl sherpa-onnx (mod_sherpa_onnx): links the sherpa-onnx C API.
+dnl Prefix must contain include/sherpa-onnx/c-api/c-api.h and lib/libsherpa-onnx-c-api.so
+AC_ARG_WITH([sherpa-onnx],
+  [AS_HELP_STRING([--with-sherpa-onnx=DIR], [sherpa-onnx install prefix for mod_sherpa_onnx (default /usr/local)])],
+  [sherpa_onnx_prefix="$withval"], [sherpa_onnx_prefix="/usr/local"])
+sherpa_onnx="false"
+save_CPPFLAGS="$CPPFLAGS"
+CPPFLAGS="$CPPFLAGS -I$sherpa_onnx_prefix/include"
+AC_CHECK_HEADER([sherpa-onnx/c-api/c-api.h], [
+  sherpa_onnx="true"
+  SHERPA_ONNX_CFLAGS="-I$sherpa_onnx_prefix/include"
+  SHERPA_ONNX_LIBS="-L$sherpa_onnx_prefix/lib -Wl,-rpath,$sherpa_onnx_prefix/lib -lsherpa-onnx-c-api -lm"
+], [
+  if module_enabled mod_sherpa_onnx; then
+    AC_MSG_ERROR([sherpa-onnx C API not found under $sherpa_onnx_prefix; use --with-sherpa-onnx=DIR to build mod_sherpa_onnx])
+  fi
+])
+CPPFLAGS="$save_CPPFLAGS"
+AC_SUBST(SHERPA_ONNX_CFLAGS)
+AC_SUBST(SHERPA_ONNX_LIBS)
+AM_CONDITIONAL([HAVE_SHERPA_ONNX],[$sherpa_onnx])
+
 PKG_CHECK_MODULES([MONGOC], [libmongoc-1.0 >= 1.0.8],[
   AM_CONDITIONAL([HAVE_MONGOC],[true])],[
   AC_MSG_RESULT([no]); AM_CONDITIONAL([HAVE_MONGOC],[false])])
@@ -2154,6 +2176,7 @@ AC_CONFIG_FILES([Makefile
 		src/mod/asr_tts/mod_cepstral/Makefile
 		src/mod/asr_tts/mod_flite/Makefile
 		src/mod/asr_tts/mod_pocketsphinx/Makefile
+		src/mod/asr_tts/mod_sherpa_onnx/Makefile
 		src/mod/asr_tts/mod_tts_commandline/Makefile
 		src/mod/codecs/mod_amr/Makefile
 		src/mod/codecs/mod_amrwb/Makefile
