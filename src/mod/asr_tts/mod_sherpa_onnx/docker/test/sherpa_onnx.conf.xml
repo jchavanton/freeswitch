@@ -1,0 +1,15 @@
+<configuration name="sherpa_onnx.conf" description="sherpa-onnx test config">
+  <settings>
+    <param name="grammar-dir" value="/tests/grammars"/>
+    <param name="encoder" value="/models/encoder-epoch-99-avg-1.int8.onnx"/>
+    <param name="decoder" value="/models/decoder-epoch-99-avg-1.onnx"/>
+    <param name="joiner"  value="/models/joiner-epoch-99-avg-1.int8.onnx"/>
+    <param name="tokens"  value="/models/tokens.txt"/>
+    <param name="num-threads" value="1"/>
+    <param name="decoding-method" value="modified_beam_search"/>
+    <param name="match-threshold" value="0.75"/>
+    <param name="no-input-timeout" value="4000"/>
+    <param name="speech-timeout" value="20000"/>
+    <param name="start-input-timers" value="true"/>
+  </settings>
+</configuration>
