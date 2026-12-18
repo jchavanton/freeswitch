@@ -5764,6 +5764,14 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 
 	tries++;
 
+	/* The socket may have been shut down while we were retrying (hangup from another
+	 * thread). Poll then returns immediately forever, so without this check a
+	 * MORE_DATA from the jitter buffer spins this thread at 100% CPU. */
+	if (tries > 1 && !switch_rtp_ready(rtp_session)) {
+		*bytes = 0;
+		return SWITCH_STATUS_GENERR;
+	}
+
 	if (tries > 20 && !(switch_channel_var_true(switch_core_session_get_channel(rtp_session->session), "rtp_jitter_buffer_accelerate"))) {
 		if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "switch_jb_reset TRIES > 20 ssrc[0x%.8X]\n", rtp_session->ssrc);
