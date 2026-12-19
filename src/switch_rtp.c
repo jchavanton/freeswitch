@@ -4285,20 +4285,23 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_change_interval(switch_rtp_t *rtp_ses
 
 static void reset_packet_stats_io_info(switch_rtp_t *rtp_session) {
 	switch_channel_t *channel = switch_core_session_get_channel(rtp_session->session);
+	char uuid_buf[SWITCH_UUID_FORMATTED_LENGTH + 1];
 	const char *uuid=NULL;
 	switch_core_session_t *b_session=NULL;
 	switch_rtp_t *b_rtp_session=NULL;
 
 	rtp_session->packet_stats_io_info_set = SWITCH_FALSE;
 	if (channel) {
-		uuid = switch_channel_get_variable_dup(channel,"bridge_uuid", SWITCH_FALSE, -1);
+		uuid = switch_channel_get_variable_copy(channel, "bridge_uuid", uuid_buf, sizeof(uuid_buf));
 	}
 	if (uuid) {
 		b_session = switch_core_session_locate(uuid);
 	}
 	if (b_session) {
-		b_rtp_session = switch_core_media_get_rtp_session(b_session, SWITCH_MEDIA_TYPE_AUDIO);
-		b_rtp_session->packet_stats_io_info_set = SWITCH_FALSE;
+		/* The peer may have no audio RTP session (media off, loopback, hanging up). */
+		if ((b_rtp_session = switch_core_media_get_rtp_session(b_session, SWITCH_MEDIA_TYPE_AUDIO))) {
+			b_rtp_session->packet_stats_io_info_set = SWITCH_FALSE;
+		}
 		switch_core_session_rwunlock(b_session);
 	}
 	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_INFO, ">>>> PACKET STATS IO INFO UNSET <<<<\n");
