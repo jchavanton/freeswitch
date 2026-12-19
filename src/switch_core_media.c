@@ -1583,6 +1583,19 @@ SWITCH_DECLARE(switch_rtp_t *) switch_core_media_get_rtp_session(switch_core_ses
 	return session->media_handle->engines[type].rtp_session;
 }
 
+SWITCH_DECLARE(void) switch_core_media_packet_stats_peer_changed(switch_core_session_t *session)
+{
+	int i;
+
+	for (i = 0; i < SWITCH_MEDIA_TYPE_TOTAL; i++) {
+		switch_rtp_t *rtp_session = switch_core_media_get_rtp_session(session, (switch_media_type_t) i);
+
+		if (rtp_session) {
+			switch_rtp_packet_stats_peer_changed(rtp_session);
+		}
+	}
+}
+
 static void switch_core_session_get_recovery_crypto_key(switch_core_session_t *session, switch_media_type_t type)
 {
 	const char *tmp;
