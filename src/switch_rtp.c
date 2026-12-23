@@ -542,6 +542,10 @@ struct switch_rtp {
 	switch_bool_t packet_stats_io_info_set;
 	/* bridge_uuid the io_info was set for: a re-bridge to a new peer must set it again */
 	char packet_stats_peer_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	/* Bumped by the bridge code when bridge_uuid changes, so reads need not look it up every time. */
+	switch_atomic_t packet_stats_peer_gen;
+	uint32_t packet_stats_peer_gen_seen;
+	uint32_t packet_stats_reads;
 };
 
 struct switch_rtcp_report_block {
@@ -6292,8 +6296,18 @@ static switch_bool_t rtp_is_remote_address_advertised_host(switch_rtp_t *rtp_ses
 }
 
 
+/* Reads between checks for a bridge_uuid change nobody told us about: about 1 s at 20 ms. */
+#define PACKET_STATS_PEER_CHECK_READS 50
+
+SWITCH_DECLARE(void) switch_rtp_packet_stats_peer_changed(switch_rtp_t *rtp_session)
+{
+	switch_atomic_inc(&rtp_session->packet_stats_peer_gen);
+}
+
 static void set_packet_stats_io_info(switch_rtp_t *rtp_session) {
 	switch_channel_t *channel = NULL;
+	/* Read before bridge_uuid: a change after this point shows up as a newer value on the next read. */
+	uint32_t peer_gen = switch_atomic_read(&rtp_session->packet_stats_peer_gen);
 	char uuid_buf[SWITCH_UUID_FORMATTED_LENGTH + 1];
 	const char *uuid=NULL;
 	switch_core_session_t *b_session=NULL;
@@ -6302,19 +6316,35 @@ static void set_packet_stats_io_info(switch_rtp_t *rtp_session) {
 	if (!rtp_session->session) {
 		return;
 	}
+
+	/* The lookup below walks every channel variable, so skip it while the peer is
+	 * known and unchanged. While a peer is not recorded yet, keep trying on every read. */
+	if (rtp_session->packet_stats_io_info_set
+		&& peer_gen == rtp_session->packet_stats_peer_gen_seen
+		&& ++rtp_session->packet_stats_reads < PACKET_STATS_PEER_CHECK_READS) {
+		return;
+	}
+
 	channel = switch_core_session_get_channel(rtp_session->session);
 	if (channel) {
-		/* Copied under the channel lock: this runs on every RTP read, and a
-		 * borrowed pointer could be freed by a concurrent uuid_bridge before
-		 * the strcmp below or the locate uses it. */
+		/* Copied under the channel lock: a borrowed pointer could be freed by a
+		 * concurrent uuid_bridge before the strcmp below or the locate uses it. */
 		uuid = switch_channel_get_variable_copy(channel, "bridge_uuid", uuid_buf, sizeof(uuid_buf));
 	}
 	/* Set once per peer, not once per session: after a re-bridge (uuid_bridge to
 	 * a new leg) the new peer would otherwise never get its io_info, and so never
 	 * a packet_stats_report. */
 	if (rtp_session->packet_stats_io_info_set
-		&& (!uuid || !strcmp(uuid, rtp_session->packet_stats_peer_uuid)))
+		&& (!uuid || !strcmp(uuid, rtp_session->packet_stats_peer_uuid))) {
+		rtp_session->packet_stats_peer_gen_seen = peer_gen;
+		rtp_session->packet_stats_reads = 0;
 		return;
+	}
+	if (rtp_session->packet_stats_io_info_set && peer_gen == rtp_session->packet_stats_peer_gen_seen
+		&& rtp_session->packet_stats_reads == PACKET_STATS_PEER_CHECK_READS) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+						  "packet_stats: bridge_uuid changed without notice, found by the periodic check\n");
+	}
 	if (uuid) {
 		b_session = switch_core_session_locate(uuid);
 	}
@@ -6336,6 +6366,8 @@ static void set_packet_stats_io_info(switch_rtp_t *rtp_session) {
 			if (rtp_session->remote_ssrc && b_rtp_session->ssrc) {
 				rtp_session->packet_stats_io_info_set = SWITCH_TRUE;
 				switch_copy_string(rtp_session->packet_stats_peer_uuid, uuid, sizeof(rtp_session->packet_stats_peer_uuid));
+				rtp_session->packet_stats_peer_gen_seen = peer_gen;
+				rtp_session->packet_stats_reads = 0;
 			}
 			switch_core_session_set_io_stats(b_rtp_session->session, &packet_stats_io_info);
 		}
