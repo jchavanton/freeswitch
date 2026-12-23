@@ -20,6 +20,9 @@ jobs:
       options: --privileged
     env:
       DEBIAN_FRONTEND: noninteractive
+      # spandsp fork built in place of the image's (FreeSWITCH needs >= 3.1.1).
+      SPANDSP_REPO: jchavanton/spandsp
+      SPANDSP_REF: stable-2026.12
 
     steps:
       - name: Checkout Sofia-Sip
@@ -49,6 +52,28 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: freeswitch
+
+      - name: Checkout spandsp (fork)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SPANDSP_REPO }}
+          ref: ${{ env.SPANDSP_REF }}
+          path: spandsp
+
+      - name: Build and install spandsp (fork) over the image's
+        shell: bash
+        working-directory: spandsp
+        run: |
+          # Same prefix and libdir as the image's libspandsp4 package, so ours replaces it.
+          LIBDIR=$(pkg-config --variable=libdir spandsp)
+          autoreconf -fi
+          ./configure --prefix=/usr --libdir="$LIBDIR"
+          make -j"$(nproc)"
+          make install
+          ldconfig
+          pkg-config --modversion spandsp
+          # Fail if the library in use is not the fork's build.
+          grep -q "Image negotiation: FINAL RESULT" "$LIBDIR/libspandsp.so"
 
       - name: Configure, Build and Install Sofia-Sip
         shell: bash
