@@ -36,6 +36,9 @@ concurrency:
 jobs:
   preconfig:
     name: "Preconfig"
+    # Packaging needs SignalWire's secrets: skip it outside signalwire/freeswitch.
+    # Every other job here needs this one, so they are skipped too.
+    if: ${{ github.repository == 'signalwire/freeswitch' }}
     runs-on: ubuntu-latest
     outputs:
       deb: ${{ steps.deb.outputs.excludes }}

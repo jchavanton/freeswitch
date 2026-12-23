@@ -6,6 +6,8 @@ on:
       - master
       - v1.10
       - v1.11
+      - fork
+      - 'fork-*'
   pull_request:
     types:
       - opened

@@ -16,6 +16,8 @@ on:
 jobs:
   build:
     name: Build MacOS
+    # xcode-27 is not a GitHub-hosted runner label: skip outside signalwire/freeswitch.
+    if: ${{ github.repository == 'signalwire/freeswitch' }}
     runs-on: xcode-27
 
     steps:
