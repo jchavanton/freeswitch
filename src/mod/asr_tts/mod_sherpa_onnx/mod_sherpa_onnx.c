@@ -60,6 +60,10 @@ static struct {
 	switch_memory_pool_t *pool;
 	const SherpaOnnxOnlineRecognizer *recognizer;
 	switch_mutex_t *decode_mutex;   /* only used when serialize_decode */
+	switch_mutex_t *sessions_mutex;
+	int sessions;                   /* open handles, each with its own decode thread */
+	int max_sessions;               /* refuse asr_open past this many; 0: no limit */
+	int decode_nice;                /* nice of the decode threads, which run SCHED_OTHER */
 
 	/* model */
 	char *encoder;
@@ -192,6 +196,7 @@ typedef struct {
 	switch_thread_cond_t *q_cond;
 	int16_t *q;
 	size_t q_len, q_cap, q_max;    /* samples */
+	int has_slot;                  /* counted in globals.sessions until close */
 	volatile int q_stop;           /* the worker also polls it between chunks, so a close never waits out a backlog */
 	uint64_t q_skip;               /* samples dropped since the worker last ran */
 	uint64_t q_dropped;            /* samples not decoded because the leg overloaded */
@@ -561,15 +566,48 @@ static void finalize_result(sherpa_t *so, const char *text)
 
 /* ------------------------------------------------------------ ASR interface */
 
+/* Every handle has a decode thread, and the model costs the same CPU on every one.
+ * Past max-sessions a new recognizer is refused, so a burst cannot take the CPU from
+ * the rest of the host; the call goes on without detection. */
+static int session_take(void)
+{
+	int ok;
+
+	switch_mutex_lock(globals.sessions_mutex);
+	ok = !globals.max_sessions || globals.sessions < globals.max_sessions;
+	if (ok) globals.sessions++;
+	switch_mutex_unlock(globals.sessions_mutex);
+	return ok;
+}
+
+static void session_release(sherpa_t *so)
+{
+	if (!so || !so->has_slot) return;
+	so->has_slot = 0;
+	switch_mutex_lock(globals.sessions_mutex);
+	globals.sessions--;
+	switch_mutex_unlock(globals.sessions_mutex);
+}
+
 static switch_status_t sherpa_asr_open(switch_asr_handle_t *ah, const char *codec, int rate, const char *dest, switch_asr_flag_t *flags)
 {
 	sherpa_t *so;
+	switch_core_session_t *session = switch_core_memory_pool_get_data(ah->memory_pool, "__session");
 
+	if (!session_take()) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "sherpa_onnx: refused, %d recognizers open (max-sessions)\n", globals.max_sessions);
+		if (session) switch_channel_set_variable(switch_core_session_get_channel(session), "sherpa_onnx_refused", "true");
+		return SWITCH_STATUS_FALSE;
+	}
 	if (!(so = switch_core_alloc(ah->memory_pool, sizeof(*so)))) {
+		switch_mutex_lock(globals.sessions_mutex);
+		globals.sessions--;
+		switch_mutex_unlock(globals.sessions_mutex);
 		return SWITCH_STATUS_MEMERR;
 	}
+	so->has_slot = 1;
 	so->pool = ah->memory_pool;
-	so->session = switch_core_memory_pool_get_data(ah->memory_pool, "__session");
+	so->session = session;
 	switch_mutex_init(&so->flag_mutex, SWITCH_MUTEX_NESTED, ah->memory_pool);
 	switch_mutex_init(&so->mutex, SWITCH_MUTEX_NESTED, ah->memory_pool);
 	ah->private_info = so;
@@ -611,6 +649,7 @@ static switch_status_t sherpa_asr_open(switch_asr_handle_t *ah, const char *code
 
 	if (!so->stream) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "sherpa_onnx: failed to create stream\n");
+		session_release(so);
 		return SWITCH_STATUS_FALSE;
 	}
 
@@ -627,6 +666,13 @@ static switch_status_t sherpa_asr_open(switch_asr_handle_t *ah, const char *code
 		if (switch_thread_create(&so->worker, attr, decode_worker, so, ah->memory_pool) != SWITCH_STATUS_SUCCESS) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "sherpa_onnx: failed to start the decode thread\n");
 			so->worker = NULL;
+			switch_mutex_lock(so->mutex);
+			if (so->stream) {
+				SherpaOnnxDestroyOnlineStream(so->stream);
+				so->stream = NULL;
+			}
+			switch_mutex_unlock(so->mutex);
+			session_release(so);
 			return SWITCH_STATUS_FALSE;
 		}
 	}
@@ -778,6 +824,7 @@ static switch_status_t sherpa_asr_close(switch_asr_handle_t *ah, switch_asr_flag
 
 	switch_clear_flag_locked(so, SOFLAG_READY);
 	switch_set_flag(ah, SWITCH_ASR_FLAG_CLOSED);
+	session_release(so);
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -960,16 +1007,18 @@ static void *SWITCH_THREAD_FUNC decode_worker(switch_thread_t *thread, void *obj
 	/* FreeSWITCH runs realtime (SCHED_FIFO) and its threads inherit that.
 	 * Decoding is the heaviest work in the process and is not latency bound:
 	 * left at FIFO it preempts the media threads, and RTP timing suffers
-	 * once the cores are busy. Run it at normal priority instead, at nice -10
-	 * so that in a burst it still outweighs the host's other normal work
-	 * (packet capture, the control API). */
+	 * once the cores are busy. Run it at normal priority instead, at
+	 * decode-nice (-10 by default): below the realtime media threads, so RTP
+	 * is never delayed, and ahead of the host's other normal work (packet
+	 * capture, the control API), which does not need to be realtime.
+	 * max-sessions bounds how much of the CPU that can take. */
 	{
 		struct sched_param sp = { 0 };
 		int rc = pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
 		if (rc) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "sherpa_onnx: could not leave realtime priority: %s\n", strerror(rc));
-		} else if (setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), -10)) {
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "sherpa_onnx: could not set nice -10: %s\n", strerror(errno));
+		} else if (setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), globals.decode_nice)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "sherpa_onnx: could not set nice %d: %s\n", globals.decode_nice, strerror(errno));
 		}
 	}
 #endif
@@ -1245,6 +1294,8 @@ static switch_status_t load_config(void)
 	globals.silence_hangover_ms = 1000;
 	globals.max_backlog_ms = 60000;
 	globals.max_listen_ms = 0;
+	globals.max_sessions = 0;
+	globals.decode_nice = -10;
 	globals.core_resample = 0;  /* FS core (speex) 8k->16k measurably hurt accuracy vs sherpa's resampler */
 
 	if (!(xml = switch_xml_open_cfg(cf, &cfg, NULL))) {
@@ -1294,6 +1345,8 @@ static switch_status_t load_config(void)
 			else if (!strcasecmp(var, "silence-hangover-ms")) globals.silence_hangover_ms = atoi(val);
 			else if (!strcasecmp(var, "max-backlog-ms")) globals.max_backlog_ms = atoi(val);
 			else if (!strcasecmp(var, "max-listen-ms")) globals.max_listen_ms = atoi(val);
+			else if (!strcasecmp(var, "max-sessions")) globals.max_sessions = atoi(val);
+			else if (!strcasecmp(var, "decode-nice")) globals.decode_nice = atoi(val);
 			else if (!strcasecmp(var, "core-resample")) globals.core_resample = switch_true(val);
 			else if (!strcasecmp(var, "serialize-decode")) globals.serialize_decode = switch_true(val);
 		}
@@ -1341,6 +1394,10 @@ static switch_status_t validate_config(void)
 		} else if (strstr(globals.modeling_unit, "bpe")) {
 			ok &= check_file("bpe-vocab", globals.bpe_vocab);
 		}
+	}
+	if (globals.max_sessions < 0 || globals.decode_nice < -20 || globals.decode_nice > 19) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "sherpa_onnx: max-sessions must be >= 0 and decode-nice within -20..19\n");
+		return SWITCH_STATUS_FALSE;
 	}
 	if (globals.num_threads < 1 || globals.feature_dim < 1 || globals.feature_sample_rate < 1 || globals.max_active_paths < 1) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "sherpa_onnx: num-threads, feature-dim, feature-sample-rate and max-active-paths must be > 0\n");
@@ -1394,6 +1451,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_sherpa_onnx_load)
 	memset(&globals, 0, sizeof(globals));
 	globals.pool = pool;
 	switch_mutex_init(&globals.decode_mutex, SWITCH_MUTEX_NESTED, pool);
+	switch_mutex_init(&globals.sessions_mutex, SWITCH_MUTEX_NESTED, pool);
 
 	if (load_config() != SWITCH_STATUS_SUCCESS || create_recognizer() != SWITCH_STATUS_SUCCESS) {
 		return SWITCH_STATUS_FALSE;
