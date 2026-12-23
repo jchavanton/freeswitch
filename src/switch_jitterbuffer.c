@@ -1030,8 +1030,8 @@ static inline int check_jb_size(switch_jb_t *jb)
 static inline switch_status_t jb_next_packet_by_seq_with_acceleration(switch_jb_t *jb, switch_jb_node_t **nodep)
 {
 	switch_status_t status = jb_next_packet_by_seq(jb, nodep);
-	switch_rtp_packet_t *packet;
-	uint32_t len;
+	switch_rtp_packet_t *packet = NULL;
+	uint32_t len = 0;
 	uint16_t seq = ntohs(jb->target_seq);
 
 	/* When using a Codec that provides voice activity detection ex. Opus, use it to
@@ -1042,6 +1042,13 @@ static inline switch_status_t jb_next_packet_by_seq_with_acceleration(switch_jb_
 
 		jb->jitter.stats.estimate_ms = (int)((*jb->jitter.estimate) / ((jb->jitter.samples_per_second)) * 1000);
 		jb->jitter.stats.buffer_size_ms = (int)((jb->packets_in_buffer * jb->jitter.samples_per_frame) / (jb->jitter.samples_per_second / 1000));
+
+		/* The packet about to be played: both acceleration checks below ask the codec's VAD about it. */
+		if (status == SWITCH_STATUS_SUCCESS) {
+			packet = &(*nodep)->packet;
+			seq = ntohs((*nodep)->packet.header.seq);
+			len = (*nodep)->len;
+		}
 
 		/* If the jitter buffer size is above the its max size, we force accelerate */
 		if (jb->packets_in_buffer >= jb->max_frame_len) {
@@ -1068,12 +1075,6 @@ static inline switch_status_t jb_next_packet_by_seq_with_acceleration(switch_jb_
 
 		/* We try to accelerate in order to remove delay when the jitter buffer is 3x larger than the estimation. */
 		if (jb->jitter.stats.buffer_size_ms > (3 * jb->jitter.stats.estimate_ms) && jb->jitter.stats.buffer_size_ms > 60) {
-			if (status == SWITCH_STATUS_SUCCESS) {
-				packet = &(*nodep)->packet;
-				seq = ntohs((*nodep)->packet.header.seq);
-				len = (*nodep)->len;
-			}
-
 			if (jb->jitter.drop_gap > 0) {
 				jb_debug(jb, SWITCH_LOG_INFO, "JITTER estimation %dms buffersize %d/%d %dms seq:%u [drop-gap][%d]\n",
 						 jb->jitter.stats.estimate_ms, jb->complete_frames, jb->frame_len, jb->jitter.stats.buffer_size_ms, seq, jb->jitter.drop_gap);
