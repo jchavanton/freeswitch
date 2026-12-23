@@ -100,6 +100,7 @@ struct pvt_s {
 
 	int use_ecm;
 	int disable_v17;
+	int disable_t6;
 	int enable_tep;
 	int enable_colour_fax;
 	int enable_image_resizing;
@@ -1027,6 +1028,15 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 		compressions |= T4_COMPRESSION_COLOUR_TO_BILEVEL;
 	if (pvt->enable_grayscale_to_bilevel)
 		compressions |= T4_COMPRESSION_GRAY_TO_BILEVEL;
+	/* fax_disable_t6: stop offering T.6 (MMR), for receivers that accept it
+	 * but render it wrongly. Page coding then falls back from JBIG to T.4 2-D
+	 * instead of T.6; ECM is unaffected. */
+	if (pvt->disable_t6) {
+		compressions &= ~T4_COMPRESSION_T6;
+		switch_channel_set_variable(channel, "fax_t6_disabled", "1");
+	} else {
+		switch_channel_set_variable(channel, "fax_t6_disabled", "0");
+	}
 
 	t30_set_supported_compressions(t30, compressions);
 
@@ -1422,6 +1432,9 @@ static pvt_t *pvt_init(switch_core_session_t *session, mod_spandsp_fax_applicati
 	} else {
 		pvt->disable_v17 = spandsp_globals.disable_v17;
 	}
+
+	/* Off unless set on the channel: default behaviour is unchanged. */
+	pvt->disable_t6 = switch_true(switch_channel_get_variable(channel, "fax_disable_t6"));
 
 	if ((tmp = switch_channel_get_variable(channel, "fax_enable_colour"))) {
 		pvt->enable_colour_fax = switch_true(tmp);
